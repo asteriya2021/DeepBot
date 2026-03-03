@@ -16,8 +16,8 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(level
 logger = logging.getLogger(name)
 
 # ===== КОНФИГУРАЦИЯ (через переменные окружения) =====
-BOT_TOKEN = os.environ.get("BOT_TOKEN")
-MANAGER_ID = os.environ.get("MANAGER_ID")
+BOT_TOKEN = os.environ.get("f9LHodD0cOJxHU9tbfHpmGTK1tefM3hgO_79YVHt0K4R6FNAdvtc_cCst9lowJyn984uLRdAZa_lJJyJthgs")
+MANAGER_ID = os.environ.get("245492641")
 
 if not BOT_TOKEN or not MANAGER_ID:
     logger.error("Ошибка: не заданы переменные окружения BOT_TOKEN и/или MANAGER_ID")
