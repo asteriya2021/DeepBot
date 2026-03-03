@@ -1,0 +1,521 @@
+import os  # <-- добавлен импорт
+import requests
+import time
+import json
+import logging
+import re
+import sqlite3
+import urllib3
+from typing import Dict, List, Optional
+
+# Отключаем предупреждения SSL (только для отладки)
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+# Настройка логирования
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+logger = logging.getLogger(name)
+
+# ===== КОНФИГУРАЦИЯ (через переменные окружения) =====
+BOT_TOKEN = os.environ.get("BOT_TOKEN")
+MANAGER_ID = os.environ.get("MANAGER_ID")
+
+if not BOT_TOKEN or not MANAGER_ID:
+    logger.error("Ошибка: не заданы переменные окружения BOT_TOKEN и/или MANAGER_ID")
+    logger.error("Укажите их в настройках запуска или в терминале:")
+    logger.error("  export BOT_TOKEN='ваш_токен' && export MANAGER_ID='id_менеджера' && python проект.py")
+    exit(1)
+
+BASE_URL = "https://platform-api.max.ru"
+HEADERS = {
+    "Authorization": BOT_TOKEN,
+    "Content-Type": "application/json"
+}
+
+# Предполагаемые endpoint'ы (уточните в документации раздела "Бот с разработкой")
+ENDPOINT_GET_UPDATES = f"{BASE_URL}/updates"  # или /events? нужно проверить
+ENDPOINT_SEND_MESSAGE = f"{BASE_URL}/messages"
+
+# ===== ХРАНЕНИЕ СОСТОЯНИЙ И ДАННЫХ ПОЛЬЗОВАТЕЛЕЙ =====
+user_states: Dict[str, str] = {}  # текущее состояние
+user_data: Dict[str, dict] = {}  # собранные данные
+
+
+# ===== СОСТОЯНИЯ (FSM) =====
+class State:
+    CLIENT_TYPE = "client_type"
+    INN = "inn"
+    CONTACT_NAME = "contact_name"
+    PHONE = "phone"
+    ADDRESS = "address"
+    WORK_TYPES = "work_types"
+    DESCRIPTION = "description"
+    MEDIA = "media"
+    CONFIRM = "confirm"
+
+
+# ===== СПИСОК ВИДОВ РАБОТ =====
+WORK_TYPES = [
+    "электрика",
+    "сантехника",
+    "кондиционеры/фанкойлы",
+    "отделочные работы",
+    "сборка/разборка мебели",
+    "клининг и уборка снега",
+    "перегородки/матирование стёкол",
+    "замена замков и дверей",
+    "прочие работы"
+]
+
+
+# ===== БАЗА ДАННЫХ =====
+def init_db():
+    conn = sqlite3.connect('orders_max.db')
+    c = conn.cursor()
+    c.execute('''
+        CREATE TABLE IF NOT EXISTS orders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id TEXT NOT NULL,
+            client_type TEXT NOT NULL,
+            inn TEXT,
+            contact_name TEXT NOT NULL,
+            phone TEXT NOT NULL,
+            address TEXT NOT NULL,
+            work_types TEXT NOT NULL,
+            description TEXT NOT NULL,
+            media_file_ids TEXT,  -- список file_id через запятую
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+    conn.commit()
+    conn.close()
+    logger.info("База данных инициализирована")
+
+
+def save_order(data: dict) -> int:
+    conn = sqlite3.connect('orders_max.db')
+    c = conn.cursor()
+    c.execute('''
+        INSERT INTO orders 
+        (user_id, client_type, inn, contact_name, phone, address, work_types, description, media_file_ids)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ''', (
+        data['user_id'],
+        data['client_type'],
+        data.get('inn', ''),
+        data['contact_name'],
+        data['phone'],
+        data['address'],
+        ','.join(data['work_types']),
+        data['description'],
+        ','.join(data.get('media_files', []))
+    ))
+    order_id = c.lastrowid
+    conn.commit()
+    conn.close()
+    return order_id
+
+
+# ===== ФУНКЦИИ ДЛЯ РАБОТЫ С API MAX =====
+def api_request(method: str, url: str, params: dict = None) -> dict:
+    """Универсальный запрос к API с заголовком авторизации"""
+    try:
+        response = requests.request(method, url, headers=HEADERS, json=params, verify=False)
+        response.raise_for_status()
+        return response.json()
+    except Exception as e:
+        logger.error(f"Ошибка API MAX: {e}")
+        if 'response' in locals():
+            logger.error(f"Ответ сервера: {response.text}")
+        return {}
+def get_updates(last_event_id: int = None) -> list:
+    """Получение новых событий (Long Polling) — endpoint нужно уточнить!"""
+    params = {}
+    if last_event_id:
+        params["last_event_id"] = last_event_id  # предположительно
+    result = api_request("GET", ENDPOINT_GET_UPDATES, params)
+    return result.get("events", [])
+
+
+def send_message(chat_id: str, text: str, reply_markup: dict = None) -> dict:
+    """Отправка текстового сообщения с inline-клавиатурой"""
+    payload = {
+        "peer_id": chat_id,  # В MAX используется peer_id, а не chat_id
+        "text": text,
+        "format": "markdown"  # Включаем поддержку Markdown
+    }
+    if reply_markup:
+        payload["attachments"] = [{
+            "type": "inline_keyboard",
+            "payload": reply_markup
+        }]
+    return api_request("POST", ENDPOINT_SEND_MESSAGE, payload)
+
+
+def send_photo(chat_id: str, file_id: str, caption: str = ""):
+    """Отправка фото по file_id (метод нужно уточнить в документации)"""
+    url = f"{BASE_URL}/messages/photo"
+    payload = {
+        "peer_id": chat_id,
+        "file_id": file_id,
+        "caption": caption
+    }
+    return api_request("POST", url, payload)
+
+
+def send_video(chat_id: str, file_id: str, caption: str = ""):
+    """Отправка видео по file_id"""
+    url = f"{BASE_URL}/messages/video"
+    payload = {
+        "peer_id": chat_id,
+        "file_id": file_id,
+        "caption": caption
+    }
+    return api_request("POST", url, payload)
+
+
+# ===== СОЗДАНИЕ INLINE-КЛАВИАТУР (по документации MAX) =====
+def make_inline_keyboard(buttons_data: List[List[dict]]) -> dict:
+    buttons = []
+    for row in buttons_data:
+        buttons_row = []
+        for btn in row:
+            buttons_row.append({
+                "type": "callback",
+                "text": btn["text"],
+                "payload": btn.get("payload", btn["text"])
+            })
+        buttons.append(buttons_row)
+    return {"buttons": buttons}
+
+
+def client_type_keyboard():
+    return make_inline_keyboard([
+        [{"text": "Юридическое лицо", "payload": "client_legal"}],
+        [{"text": "Физическое лицо", "payload": "client_individual"}]
+    ])
+
+
+def work_types_keyboard(selected: List[str]):
+    buttons = []
+    for work in WORK_TYPES:
+        mark = "✅ " if work in selected else ""
+        buttons.append([{
+            "text": f"{mark}{work}",
+            "payload": f"work_{work}"
+        }])
+    buttons.append([{"text": "➡️ Готово (далее)", "payload": "work_done"}])
+    return make_inline_keyboard(buttons)
+
+
+def skip_media_keyboard():
+    return make_inline_keyboard([
+        [{"text": "⏭️ Пропустить (без фото/видео)", "payload": "skip_media"}]
+    ])
+
+
+def confirm_keyboard():
+    return make_inline_keyboard([
+        [{"text": "📨 Отправить заявку", "payload": "send_order"}]
+    ])
+
+
+# ===== ОБРАБОТКА ВХОДЯЩИХ СОБЫТИЙ =====
+def handle_update(update: dict):
+    event_type = update.get("type")
+
+    if event_type == "message_callback":
+        chat_id = update.get("from", {}).get("id")
+        callback_data = update.get("callback", {}).get("payload")
+        if not chat_id or not callback_data:
+            return
+        handle_callback(chat_id, callback_data)
+        return
+
+    if event_type == "message":
+        payload = update.get("payload", {})
+        chat_id = payload.get("from", {}).get("id")
+        text = payload.get("text", "")
+        attachments = payload.get("attachments", [])
+        has_photo = any(att.get("type") == "photo" for att in attachments)
+        has_video = any(att.get("type") == "video" for att in attachments)
+        file_id = None
+        if attachments:
+            att = attachments[0]
+            if att.get("type") in ("photo", "video"):
+                file_id = att.get("file_id")
+
+        if not chat_id:
+            return
+
+        if text == "/start":
+            handle_start(chat_id)
+            return
+
+        state = user_states.get(chat_id)
+        if not state:
+            send_message(chat_id, "Начните с команды /start")
+            return
+if state == State.CLIENT_TYPE:
+            handle_client_type(chat_id, text)
+        elif state == State.INN:
+            handle_inn(chat_id, text)
+        elif state == State.CONTACT_NAME:
+            handle_contact_name(chat_id, text)
+        elif state == State.PHONE:
+            handle_phone(chat_id, text)
+        elif state == State.ADDRESS:
+            handle_address(chat_id, text)
+        elif state == State.WORK_TYPES:
+            handle_work_types(chat_id, text)
+        elif state == State.DESCRIPTION:
+            handle_description(chat_id, text)
+        elif state == State.MEDIA:
+            handle_media(chat_id, text, has_photo, has_video, file_id)
+        elif state == State.CONFIRM:
+            handle_confirm(chat_id, text)
+
+
+def handle_callback(chat_id: str, callback_data: str):
+    state = user_states.get(chat_id)
+
+    if callback_data == "client_legal":
+        user_data[chat_id]['client_type'] = 'legal'
+        user_states[chat_id] = State.INN
+        send_message(chat_id, "Введите ИНН компании (10 или 12 цифр):")
+        return
+    elif callback_data == "client_individual":
+        user_data[chat_id]['client_type'] = 'individual'
+        user_states[chat_id] = State.CONTACT_NAME
+        send_message(chat_id, "Как к вам обращаться (имя)?")
+        return
+    elif callback_data == "skip_media" and state == State.MEDIA:
+        user_states[chat_id] = State.CONFIRM
+        show_summary(chat_id)
+        return
+    elif callback_data == "send_order" and state == State.CONFIRM:
+        handle_confirm(chat_id, "Отправить заявку")
+        return
+    elif callback_data == "work_done" and state == State.WORK_TYPES:
+        handle_work_types(chat_id, "Готово (далее)")
+        return
+    elif callback_data.startswith("work_") and state == State.WORK_TYPES:
+        work = callback_data[5:]
+        handle_work_types(chat_id, work)
+        return
+
+
+def handle_start(chat_id: str):
+    user_states[chat_id] = State.CLIENT_TYPE
+    user_data[chat_id] = {}
+    send_message(
+        chat_id,
+        "*Добро пожаловать!*\n\n"
+        "Корпоративный ремонт и техническое обслуживание помещений 24/7.\n"
+        "Выберите тип клиента:",
+        reply_markup=client_type_keyboard()
+    )
+
+
+def handle_client_type(chat_id: str, text: str):
+    send_message(chat_id, "Пожалуйста, выберите тип клиента нажатием кнопки выше.")
+
+
+def handle_inn(chat_id: str, inn: str):
+    if not re.fullmatch(r'\d{10}|\d{12}', inn):
+        send_message(chat_id, "❌ ИНН должен содержать 10 или 12 цифр. Попробуйте ещё раз:")
+        return
+    user_data[chat_id]['inn'] = inn
+    user_states[chat_id] = State.CONTACT_NAME
+    send_message(chat_id, "Как к вам обращаться (имя / должность)?")
+
+
+def handle_contact_name(chat_id: str, name: str):
+    if len(name) < 2:
+        send_message(chat_id, "❌ Слишком короткое имя. Введите ещё раз:")
+        return
+    user_data[chat_id]['contact_name'] = name
+    user_states[chat_id] = State.PHONE
+    send_message(
+        chat_id,
+        f"Приятно познакомиться, *{name}*! 😊\n\nВведите контактный номер телефона:"
+    )
+
+
+def handle_phone(chat_id: str, phone: str):
+    if len(phone) < 5:
+        send_message(chat_id, "❌ Введите корректный номер телефона:")
+        return
+    user_data[chat_id]['phone'] = phone
+    user_states[chat_id] = State.ADDRESS
+    send_message(chat_id, "Введите адрес, где нужно выполнить работы:")
+
+
+def handle_address(chat_id: str, address: str):
+    if len(address) < 5:
+        send_message(chat_id, "❌ Слишком короткий адрес. Повторите ввод:")
+        return
+    user_data[chat_id]['address'] = address
+    user_data[chat_id]['selected_works'] = []
+    user_states[chat_id] = State.WORK_TYPES
+    send_message(
+        chat_id,
+        "Выберите виды работ (можно несколько). После выбора нажмите *'Готово (далее)'*:",
+        reply_markup=work_types_keyboard([])
+    )
+
+
+def handle_work_types(chat_id: str, text: str):
+    data = user_data[chat_id]
+    selected = data.get('selected_works', [])
+if text == "Готово (далее)":
+        if not selected:
+            send_message(chat_id, "❌ Выберите хотя бы один вид работ.")
+            return
+        data['work_types'] = selected
+        user_states[chat_id] = State.DESCRIPTION
+        send_message(chat_id, "Кратко опишите задачу:")
+    elif text.startswith("work_"):
+        work = text[5:]
+        clean_work = work.replace("✅ ", "")
+        if clean_work in selected:
+            selected.remove(clean_work)
+        else:
+            selected.append(clean_work)
+        data['selected_works'] = selected
+        send_message(
+            chat_id,
+            "Выберите виды работ (можно несколько). После выбора нажмите *'Готово (далее)'*:",
+            reply_markup=work_types_keyboard(selected)
+        )
+    else:
+        send_message(chat_id, "Пожалуйста, используйте кнопки.")
+
+
+def handle_description(chat_id: str, desc: str):
+    if len(desc) < 5:
+        send_message(chat_id, "❌ Слишком короткое описание. Опишите задачу подробнее:")
+        return
+    user_data[chat_id]['description'] = desc
+    user_data[chat_id]['media_files'] = []
+    user_states[chat_id] = State.MEDIA
+    send_message(
+        chat_id,
+        "Прикрепите фото и/или видео (до 10 файлов) или нажмите кнопку ниже, если файлы не нужны.",
+        reply_markup=skip_media_keyboard()
+    )
+
+
+def handle_media(chat_id: str, text: str, has_photo: bool, has_video: bool, file_id: Optional[str]):
+    data = user_data[chat_id]
+    media_list = data.get('media_files', [])
+
+    if (has_photo or has_video) and file_id:
+        media_list.append(file_id)
+        data['media_files'] = media_list
+
+        if len(media_list) >= 10:
+            user_states[chat_id] = State.CONFIRM
+            show_summary(chat_id)
+        else:
+            send_message(
+                chat_id,
+                f"✅ Файл добавлен. Загружено {len(media_list)} из 10. Можете добавить ещё или нажмите кнопку пропуска."
+            )
+    else:
+        pass
+
+
+def show_summary(chat_id: str):
+    data = user_data[chat_id]
+    summary = (
+        f"📋 Проверьте данные заявки:**\n\n"
+        f"**Тип клиента: {'Юрлицо' if data['client_type'] == 'legal' else 'Физлицо'}\n"
+    )
+    if data.get('inn'):
+        summary += f"ИНН: {data['inn']}\n"
+    summary += (
+        f"Контактное лицо: {data['contact_name']}\n"
+        f"Телефон: {data['phone']}\n"
+        f"Адрес: {data['address']}\n"
+        f"Виды работ: {', '.join(data['work_types'])}\n"
+        f"Описание: {data['description']}\n"
+        f"Файлы: {len(data.get('media_files', []))} шт.\n\n"
+        f"Всё верно? Нажмите кнопку для отправки."
+    )
+    send_message(chat_id, summary, reply_markup=confirm_keyboard())
+
+
+def handle_confirm(chat_id: str, text: str):
+    if text != "Отправить заявку":
+        send_message(chat_id, "Нажмите кнопку *'Отправить заявку'* для подтверждения.")
+        return
+
+    data = user_data.get(chat_id)
+    if not data:
+        send_message(chat_id, "Ошибка: данные не найдены. Начните заново /start")
+        return
+
+    order_id = save_order({
+        'user_id': chat_id,
+        'client_type': data['client_type'],
+        'inn': data.get('inn', ''),
+        'contact_name': data['contact_name'],
+        'phone': data['phone'],
+        'address': data['address'],
+        'work_types': data['work_types'],
+        'description': data['description'],
+        'media_files': data.get('media_files', [])
+    })
+send_message(
+        chat_id,
+        f"✅ Отлично, заявка №{order_id} отправлена!**\n"
+        "Наш менеджер свяжется с вами в ближайшее время."
+    )
+
+    manager_text = (
+        f"🔔 **Новая заявка #{order_id}**\n\n"
+        f"**Клиент: ID {chat_id}\n"
+        f"Тип: {'Юрлицо' if data['client_type'] == 'legal' else 'Физлицо'}\n"
+    )
+    if data.get('inn'):
+        manager_text += f"ИНН: {data['inn']}\n"
+    manager_text += (
+        f"Контакт: {data['contact_name']}\n"
+        f"Телефон: {data['phone']}\n"
+        f"Адрес: {data['address']}\n"
+        f"Работы: {', '.join(data['work_types'])}\n"
+        f"Описание: {data['description']}\n"
+    )
+    send_message(MANAGER_ID, manager_text)
+
+    for file_id in data.get('media_files', []):
+        send_photo(MANAGER_ID, file_id)
+
+    user_states.pop(chat_id, None)
+    user_data.pop(chat_id, None)
+
+
+# ===== ОСНОВНОЙ ЦИКЛ POLLING =====
+def main():
+    init_db()
+    logger.info("Бот MAX запущен (Long Polling)...")
+    last_event_id = 0
+    while True:
+        try:
+            updates = get_updates(last_event_id=last_event_id)
+            for update in updates:
+                handle_update(update)
+                event_id = update.get("event_id")
+                if event_id and event_id >= last_event_id:
+                    last_event_id = event_id + 1
+            time.sleep(1)
+        except KeyboardInterrupt:
+            logger.info("Бот остановлен.")
+            break
+        except Exception as e:
+            logger.error(f"Ошибка в основном цикле: {e}")
+            time.sleep(5)
+
+
+if name == "main":
+    main()
